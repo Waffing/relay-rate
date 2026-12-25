@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto'
 import { mkdtempSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
+import { DatabaseSync } from 'node:sqlite'
 import { test, type TestContext } from 'node:test'
 import request from 'supertest'
 import type { AdminConfig, Model, Preview, SiteConfig } from '../shared/types'
@@ -39,9 +40,9 @@ function setup(t: TestContext, prices = mockPrices) {
   return app
 }
 
-async function authenticate(app: ReturnType<typeof createApp>) {
+async function authenticate(app: ReturnType<typeof createApp>, loginPassword = password) {
   const agent = request.agent(app)
-  const result = await agent.post(`${prefix}/login`).send({ password }).expect(200)
+  const result = await agent.post(`${prefix}/login`).send({ password: loginPassword }).expect(200)
   const csrf = String(result.body.csrf)
   assert.ok(csrf.length >= 32)
   return {
@@ -110,6 +111,80 @@ test('trusted HTTPS proxy issues host-only secure cookies', async (t) => {
     assert.ok(cookie.includes(token))
   }
   assert.ok(!cookie.includes('Domain='))
+})
+
+test('changing the password requires a session, CSRF, the current password and matching new values', async (t) => {
+  const app = setup(t)
+  const admin = await authenticate(app)
+  const next = randomBytes(20).toString('hex')
+  const data = { currentPassword: password, newPassword: next, confirmPassword: next }
+  await request(app).put(`${prefix}/password`).send(data).expect(401)
+  await admin.agent.put(`${prefix}/password`).send(data).expect(403)
+  await admin.put('/password', data).set('Origin', 'https://other.invalid').expect(403)
+  await admin.put('/password', { ...data, confirmPassword: password }).expect(400)
+  for (const value of ['short', ' '.repeat(15), password, 'x'.repeat(1025)]) {
+    await admin.put('/password', { ...data, newPassword: value, confirmPassword: value }).expect(400)
+  }
+  await admin
+    .put('/password', { ...data, currentPassword: next + 'x' })
+    .expect(400, { error: '当前密码不正确' })
+  await admin.config()
+  await authenticate(app)
+})
+
+test('incorrect current passwords share the sign-in rate limit', async (t) => {
+  const app = setup(t)
+  const admin = await authenticate(app)
+  const next = randomBytes(20).toString('hex')
+  const data = { currentPassword: 'wrong', newPassword: next, confirmPassword: next }
+  for (let i = 0; i < 8; i++) await admin.put('/password', data).expect(400)
+  await admin
+    .put('/password', { ...data, currentPassword: password })
+    .expect('Retry-After', /^\d+$/)
+    .expect(429)
+  await request(app).post(`${prefix}/login`).send({ password }).expect(429)
+})
+
+test('password changes revoke all sessions and previews, persist across restarts and allow a deliberate reset', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'relay-rate-'))
+  const dbPath = join(dir, 'test.sqlite')
+  const next = randomBytes(6).toString('hex')
+  const reset = randomBytes(20).toString('hex')
+  let app = createApp({ ...options, dbPath }, mockPrices)
+  t.after(() => {
+    app.locals.close()
+    rmSync(dir, { recursive: true, force: true })
+  })
+  const admin = await authenticate(app)
+  const other = await authenticate(app)
+  const before = await admin.config()
+  await other.post('/prices/preview').expect(200)
+  const changed = await admin
+    .put('/password', { currentPassword: password, newPassword: next, confirmPassword: next })
+    .expect(200, { ok: true })
+  assert.match(String(changed.headers['set-cookie']), /relay-rate=;/)
+  await admin.agent.get(`${prefix}/config`).expect(401)
+  await other.agent.get(`${prefix}/config`).expect(401)
+  await request(app).post(`${prefix}/login`).send({ password }).expect(401)
+  const fresh = await authenticate(app, next)
+  assert.deepEqual(await fresh.config(), before)
+  app.locals.close()
+  const db = new DatabaseSync(dbPath, { readOnly: true })
+  try {
+    const row = db.prepare('SELECT * FROM admin_password').get()!
+    assert.notEqual(row.bootstrap, row.credential)
+    for (const value of [password, next]) assert.ok(!JSON.stringify(row).includes(value))
+    assert.equal(db.prepare('SELECT COUNT(*) AS count FROM previews').get()!.count, 0)
+  } finally {
+    db.close()
+  }
+  app = createApp({ ...options, dbPath }, mockPrices)
+  await request(app).post(`${prefix}/login`).send({ password }).expect(401)
+  assert.deepEqual(await (await authenticate(app, next)).config(), before)
+  app.locals.close()
+  app = createApp({ ...options, dbPath, password: reset }, mockPrices)
+  await request(app).post(`${prefix}/login`).send({ password: next }).expect(401)
+  assert.deepEqual(await (await authenticate(app, reset)).config(), before)
 })
 
 test('settings, model and bookmark CRUD validate data and protect the default model', async (t) => {

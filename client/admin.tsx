@@ -10,6 +10,7 @@ import {
   RotateCcw,
   RefreshCw,
   Settings2,
+  KeyRound,
   LogOut,
   Save,
   Eye,
@@ -406,13 +407,15 @@ export default function Admin() {
     [loading, setLoading] = useState(true),
     [error, setError] = useState('')
   const [tab, setTab] = useState('models'),
-    [visible, setVisible] = useState(false)
+    [visible, setVisible] = useState(false),
+    [changingPassword, setChangingPassword] = useState(false)
   const [model, setModel] = useState<Model>(),
     [bookmark, setBookmark] = useState<Bookmark>(),
     [confirm, setConfirm] = useState<{ title: string; text: string; run: () => void }>()
   const [preview, setPreview] = useState<Preview>(),
     [selected, setSelected] = useState<string[]>([])
   function close() {
+    setChangingPassword(false)
     setModel(undefined)
     setBookmark(undefined)
     setConfirm(undefined)
@@ -470,6 +473,18 @@ export default function Admin() {
       notify('更改已保存')
     })
   }
+  function changePassword(e: FormEvent<HTMLFormElement>) {
+    const data = formData(e)
+    if (data.get('newPassword') !== data.get('confirmPassword')) {
+      setError('两次输入的新密码不一致')
+      return
+    }
+    void run(async () => {
+      await api('admin/password', 'PUT', Object.fromEntries(data), csrf)
+      clear()
+      notify('密码已修改，请用新密码登录')
+    })
+  }
   if (loading)
     return (
       <div className="loading">
@@ -483,7 +498,7 @@ export default function Admin() {
         <form
           className="panel stack"
           onSubmit={(e) => {
-            const password = new FormData(e.currentTarget).get('password')
+            const password = formData(e).get('password')
             void run(async () => {
               const login = await api<{ csrf: string }>('admin/login', 'POST', { password })
               setCsrf(login.csrf)
@@ -559,19 +574,32 @@ export default function Admin() {
             项待发布
           </p>
         </div>
-        <button
-          className="soft"
-          disabled={busy}
-          onClick={() =>
-            run(async () => {
-              await api('admin/logout', 'POST', {}, csrf)
-              clear()
-            })
-          }
-        >
-          <LogOut />
-          退出登录
-        </button>
+        <div className="actions">
+          <button
+            className="soft"
+            disabled={busy}
+            onClick={() => {
+              close()
+              setChangingPassword(true)
+            }}
+          >
+            <KeyRound />
+            修改密码
+          </button>
+          <button
+            className="soft"
+            disabled={busy}
+            onClick={() =>
+              run(async () => {
+                await api('admin/logout', 'POST', {}, csrf)
+                clear()
+              })
+            }
+          >
+            <LogOut />
+            退出登录
+          </button>
+        </div>
       </div>
       <nav className="admin-nav">
         {tabs.map(([k, n, Icon]) => (
@@ -589,7 +617,7 @@ export default function Admin() {
           </button>
         ))}
       </nav>
-      {error && !confirm && !bookmark && !model && tab !== 'settings' && (
+      {error && !changingPassword && !confirm && !bookmark && !model && tab !== 'settings' && (
         <p role="alert" className="error">
           {error}
         </p>
@@ -599,7 +627,8 @@ export default function Admin() {
           models={models}
           data={settings}
           save={(data) => mutate('settings', 'PUT', data)}
-          {...{ busy, error }}
+          busy={busy}
+          error={changingPassword ? '' : error}
         />
       ) : tab === 'history' ? (
         <section className="panel stack">
@@ -779,6 +808,53 @@ export default function Admin() {
             </div>
           ))}
         </section>
+      )}
+      {changingPassword && (
+        <Modal title="修改密码" close={() => !busy && close()}>
+          <form className="stack" onSubmit={changePassword}>
+            <p className="muted">新密码至少需要 12 个字符。保存后，所有设备都需要重新登录。</p>
+            <Field
+              label="当前密码"
+              name="currentPassword"
+              type="password"
+              autoComplete="current-password"
+              maxLength={1024}
+              required
+            />
+            <Field
+              label="新密码"
+              name="newPassword"
+              type="password"
+              autoComplete="new-password"
+              minLength={12}
+              maxLength={1024}
+              required
+            />
+            <Field
+              label="确认新密码"
+              name="confirmPassword"
+              type="password"
+              autoComplete="new-password"
+              minLength={12}
+              maxLength={1024}
+              required
+            />
+            {error && (
+              <p role="alert" className="error">
+                {error}
+              </p>
+            )}
+            <div className="modal-actions">
+              <button type="button" className="soft" disabled={busy} onClick={close}>
+                取消
+              </button>
+              <button className="primary" disabled={busy}>
+                {busy ? <LoaderCircle className="spin" /> : <Save />}
+                保存新密码
+              </button>
+            </div>
+          </form>
+        </Modal>
       )}
       {model && (
         <Modal wide title={models.some((m) => m.id === model.id) ? '编辑模型' : '添加模型'} close={close}>

@@ -1,10 +1,11 @@
-import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import { resolve } from 'node:path'
 import { isDeepStrictEqual } from 'node:util'
-import express, { type ErrorRequestHandler, type Request } from 'express'
+import express, { type ErrorRequestHandler, type Request, type Response } from 'express'
 import { z } from 'zod'
 import type { Change, Model, Prices, SiteConfig, Tier } from '../shared/types'
 import { openStore, SESSION_MS } from './db'
+import { deriveCredential, matchesPassword } from './password'
 import { fetchPrices } from './pricing'
 
 interface AppOptions {
@@ -105,6 +106,15 @@ const publishSchema = z.strictObject({
   previewId: z.uuid(),
   changeIds: z.array(z.string().min(1).max(256)).min(1).max(500),
 })
+const validPassword = (value: string) => value.trim().length >= 12 && value.length <= 1024
+const passwordSchema = z
+  .strictObject({
+    currentPassword: z.string().max(1024),
+    newPassword: z.string().refine(validPassword, '新密码需为 12 至 1024 个字符'),
+    confirmPassword: z.string().max(1024),
+  })
+  .refine((p) => p.newPassword === p.confirmPassword, '两次输入的新密码不一致')
+  .refine((p) => p.currentPassword !== p.newPassword, '新密码不能与当前密码相同')
 
 function sorted(config: SiteConfig) {
   const compare = (a: Model | SiteConfig['bookmarks'][number], b: typeof a) =>
@@ -139,20 +149,14 @@ function updatePrices(models: Model[], changes: Change[], checkedAt: string) {
   return [...updates.values()]
 }
 
-function hash(value: string) {
-  return createHash('sha256').update(value).digest()
-}
-
 export function createApp(options: AppOptions, loadPrices: typeof fetchPrices = fetchPrices) {
   const { dbPath, password, trustProxy, secureCookies } = options
-  if (password.trim().length < 12 || password.length > 1024) {
+  if (!validPassword(password)) {
     throw new Error('请设置 12 至 1024 位 ADMIN_PASSWORD')
   }
-  const passwordHash = hash(password)
   const cookie = secureCookies ? '__Host-relay-rate' : 'relay-rate'
   const cookieOptions = { httpOnly: true, secure: secureCookies, sameSite: 'strict' as const, path: '/' }
-  // Rotating ADMIN_PASSWORD also invalidates existing sessions without storing it in SQLite.
-  const digest = (token: string) => createHmac('sha256', passwordHash).update(token).digest('hex')
+  const digest = (token: string) => createHash('sha256').update(token).digest('hex')
   function sessionKey(req: Request) {
     const part = req
       .get('Cookie')
@@ -161,7 +165,7 @@ export function createApp(options: AppOptions, loadPrices: typeof fetchPrices = 
       .find((v) => v.startsWith(`${cookie}=`))
     return part ? digest(part.slice(cookie.length + 1)) : ''
   }
-  const store = openStore(dbPath)
+  const store = openStore(dbPath, password)
   const app = express()
   app.locals.close = store.close
   app.disable('x-powered-by')
@@ -214,25 +218,47 @@ export function createApp(options: AppOptions, loadPrices: typeof fetchPrices = 
     const csrf = store.session(sessionKey(req)) || ''
     res.json({ authenticated: Boolean(csrf), csrf })
   })
-  admin.post('/login', (req, res) => {
+  // Bound memory use in the small production container, including during password changes.
+  const verifying = new Set<string>()
+  async function checkPassword(req: Request, res: Response, submitted: unknown, replacement?: string) {
     const client = req.ip || req.socket.remoteAddress || 'local'
     const retryAfter = store.retryAfter(client)
     if (retryAfter) {
       res.set('Retry-After', String(retryAfter))
-      throw new ApiError(429, '登录尝试过于频繁，请稍后重试')
+      throw new ApiError(429, '密码尝试过于频繁，请稍后重试')
     }
-    const submitted = req.body?.password
-    if (
-      typeof submitted !== 'string' ||
-      submitted.length > 1024 ||
-      !timingSafeEqual(hash(submitted), passwordHash)
-    ) {
-      store.failedLogin(client)
-      throw new ApiError(401, '管理密码不正确')
+    if (verifying.has(client) || verifying.size >= 2) {
+      res.set('Retry-After', '1')
+      throw new ApiError(429, '正在验证密码，请稍后重试')
     }
+    verifying.add(client)
+    try {
+      const credential = store.credential()
+      if (
+        typeof submitted !== 'string' ||
+        !validPassword(submitted) ||
+        !(await matchesPassword(submitted, credential))
+      ) {
+        store.failedLogin(client)
+        if (replacement !== undefined) throw new ApiError(400, '当前密码不正确')
+        throw new ApiError(401, '管理密码不正确')
+      }
+      if (replacement !== undefined) {
+        const next = await deriveCredential(replacement)
+        if (!store.changePassword(res.locals.owner, next)) throw new ApiError(401, '请重新登录管理后台')
+      }
+      return { client, credential }
+    } finally {
+      verifying.delete(client)
+    }
+  }
+  admin.post('/login', async (req, res) => {
+    const { client, credential } = await checkPassword(req, res, req.body?.password)
     const token = randomBytes(32).toString('base64url')
     const csrf = randomBytes(32).toString('base64url')
-    store.signIn(client, digest(token), csrf, sessionKey(req))
+    if (!store.signIn(client, digest(token), csrf, sessionKey(req), credential)) {
+      throw new ApiError(401, '管理密码已更改，请重新登录')
+    }
     res.cookie(cookie, token, { ...cookieOptions, maxAge: SESSION_MS })
     res.json({ authenticated: true, csrf })
   })
@@ -248,6 +274,11 @@ export function createApp(options: AppOptions, loadPrices: typeof fetchPrices = 
   })
   admin.post('/logout', (_req, res) => {
     store.signOut(res.locals.owner)
+    res.clearCookie(cookie, cookieOptions).json({ ok: true })
+  })
+  admin.put('/password', async (req, res) => {
+    const { currentPassword, newPassword } = passwordSchema.parse(req.body)
+    await checkPassword(req, res, currentPassword, newPassword)
     res.clearCookie(cookie, cookieOptions).json({ ok: true })
   })
   admin.get('/config', (_req, res) => {
@@ -373,11 +404,9 @@ export function createApp(options: AppOptions, loadPrices: typeof fetchPrices = 
       res.status(error.status).json({ error: error.message })
     } else if (error instanceof z.ZodError) {
       const message = error.issues[0]?.message
-      res
-        .status(400)
-        .json({
-          error: message && /[\u4e00-\u9fff]/.test(message) ? message : '请检查填写内容、数值范围和必填项',
-        })
+      res.status(400).json({
+        error: message && /[\u4e00-\u9fff]/.test(message) ? message : '请检查填写内容、数值范围和必填项',
+      })
     } else if ([400, 404, 413, 415].includes(error?.status)) {
       res
         .status(error.status)

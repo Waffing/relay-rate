@@ -247,12 +247,39 @@ try {
   await click('确认')
   await page.getByText(/回滚 1 项/).waitFor()
   assert.equal((await getPublic()).models[0].tiers[0].input, 8)
+  for (const [index, name] of themes.entries()) {
+    await theme(name)
+    await click('修改密码')
+    for (const width of sizes) {
+      await resize(width)
+      await geometry(`password dialog ${name} ${width}`)
+      if (width === 320 || width === 1280)
+        await page.screenshot({ path: `${dir}/password-${index}-${width}.png` })
+    }
+    await click('取消')
+  }
+  await resize(375)
+  await click('修改密码')
+  const next = randomBytes(18).toString('base64url')
+  await field('currentPassword').fill(password)
+  await field('newPassword').fill(next)
+  await field('confirmPassword').fill(next + 'x')
+  await click('保存新密码')
+  await page.getByText('两次输入的新密码不一致').waitFor()
+  await field('confirmPassword').fill(next)
+  await click('保存新密码')
+  await button('登录').waitFor()
+  assert.equal((await context.request.get(base + '/api/admin/config')).status(), 401)
+  assert.equal((await context.request.post(base + '/api/admin/login', { data: { password } })).status(), 401)
+  await field('password').fill(next)
+  await click('登录')
+  await button('修改密码').waitFor()
   await click('退出登录')
   await button('登录').waitFor()
   assert.equal((await context.request.get(base + '/api/admin/config')).status(), 401)
   assert.deepEqual(issues, [])
   console.log(
-    'Calculator, clipboard, persistence, station sorting, admin CRUD, publish, rollback, logout passed.',
+    'Calculator, clipboard, persistence, station sorting, admin CRUD, publish, rollback, password change (4 themes × 8 widths), logout passed.',
   )
 } catch (e) {
   await page.screenshot({ path: `${dir}/failure.png` })

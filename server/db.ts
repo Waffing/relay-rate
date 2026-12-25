@@ -4,6 +4,7 @@ import { dirname } from 'node:path'
 import { DatabaseSync } from 'node:sqlite'
 import type { HistoryEntry, Model, Preview, SiteConfig } from '../shared/types'
 import { seedConfig } from '../shared/seed'
+import { bootstrapCredential } from './password'
 
 export const SESSION_MS = 12 * 60 * 60 * 1000
 const PREVIEW_MS = 15 * 60 * 1000
@@ -14,7 +15,7 @@ const MAX_FAILURES = 8
 // published update can never expose a mixture of old and new tier prices.
 type PersistedChange = { before: Model; after: Model }
 
-export function openStore(path: string) {
+export function openStore(path: string, initialPassword: string) {
   if (path !== ':memory:') mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
   const db = new DatabaseSync(path)
   db.exec(`
@@ -29,6 +30,9 @@ export function openStore(path: string) {
     CREATE TABLE IF NOT EXISTS bookmarks (id TEXT PRIMARY KEY, payload TEXT NOT NULL) STRICT;
     CREATE TABLE IF NOT EXISTS history (
       id TEXT PRIMARY KEY, details TEXT NOT NULL, snapshots TEXT NOT NULL
+    ) STRICT;
+    CREATE TABLE IF NOT EXISTS admin_password (
+      singleton INTEGER PRIMARY KEY CHECK(singleton=1), bootstrap TEXT NOT NULL, credential TEXT NOT NULL
     ) STRICT;
     CREATE TABLE IF NOT EXISTS sessions (
       digest TEXT PRIMARY KEY, csrf TEXT NOT NULL, expires INTEGER NOT NULL
@@ -64,6 +68,14 @@ export function openStore(path: string) {
   }
 
   transaction(() => {
+    // A restart preserves the password chosen in the UI. A changed deployment
+    // secret explicitly resets it and revokes sessions, including legacy ones.
+    const row = db.prepare('SELECT bootstrap FROM admin_password').get()
+    const bootstrap = bootstrapCredential(initialPassword, row && String(row.bootstrap))
+    if (row?.bootstrap !== bootstrap) {
+      db.prepare('INSERT OR REPLACE INTO admin_password VALUES (1,?,?)').run(bootstrap, bootstrap)
+      db.exec('DELETE FROM sessions; DELETE FROM login_attempts')
+    }
     if (db.prepare('SELECT singleton FROM site').get()) return
     db.prepare('INSERT INTO site (singleton, settings) VALUES (1,?)').run(JSON.stringify(seedConfig.settings))
     seedConfig.models.forEach(saveModel)
@@ -92,6 +104,14 @@ export function openStore(path: string) {
     db.prepare('DELETE FROM login_attempts WHERE expires<=?').run(now)
   }
   prune()
+
+  function credential() {
+    return String(db.prepare('SELECT credential FROM admin_password').get()!.credential)
+  }
+  function session(digest: string) {
+    const row = db.prepare('SELECT csrf FROM sessions WHERE digest=? AND expires>?').get(digest, Date.now())
+    return row && String(row.csrf)
+  }
 
   return {
     close: () => db.close(),
@@ -132,16 +152,25 @@ export function openStore(path: string) {
         'DELETE FROM history WHERE rowid NOT IN (SELECT rowid FROM history ORDER BY rowid DESC LIMIT 100)',
       )
     },
-    session(digest: string) {
-      const row = db.prepare('SELECT csrf FROM sessions WHERE digest=? AND expires>?').get(digest, Date.now())
-      return row && String(row.csrf)
+    credential,
+    session,
+    // Recheck inside each transaction because scrypt runs asynchronously.
+    changePassword(owner: string, next: string) {
+      return transaction(() => {
+        if (!session(owner)) return false
+        db.prepare('UPDATE admin_password SET credential=?').run(next)
+        db.exec('DELETE FROM sessions; DELETE FROM login_attempts')
+        return true
+      })
     },
-    signIn(client: string, digest: string, csrf: string, oldSession: string) {
-      transaction(() => {
+    signIn(client: string, digest: string, csrf: string, oldSession: string, verified: string) {
+      return transaction(() => {
+        if (credential() !== verified) return false
         prune()
         db.prepare('DELETE FROM login_attempts WHERE client=?').run(client)
         db.prepare('DELETE FROM sessions WHERE digest=?').run(oldSession)
         db.prepare('INSERT INTO sessions VALUES (?,?,?)').run(digest, csrf, Date.now() + SESSION_MS)
+        return true
       })
     },
     signOut(digest: string) {
