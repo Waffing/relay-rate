@@ -1,0 +1,28 @@
+# 将所有 example.org 和证书路径替换为实际域名及证书路径。
+# 首次签发证书时只启用 HTTP 段。创建证书后再启用第二段。
+server {
+    listen 80;
+    listen [::]:80;
+    server_name example.org;
+    location ^~ /.well-known/acme-challenge/ { root /var/www/relay-rate; }
+    location / { return 301 https://$host$request_uri; }
+}
+
+server {
+    listen 443 ssl;
+    listen [::]:443 ssl;
+    server_name example.org;
+    ssl_certificate /etc/letsencrypt/live/example.org/fullchain.pem;
+    ssl_certificate_key /etc/letsencrypt/live/example.org/privkey.pem;
+    ssl_protocols TLSv1.2 TLSv1.3;
+    location ^~ /.well-known/acme-challenge/ { root /var/www/relay-rate; }
+    location / {
+        proxy_pass http://127.0.0.1:17843;
+        proxy_http_version 1.1;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header Connection "";
+        proxy_read_timeout 35s;
+    }
+}

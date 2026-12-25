@@ -1,0 +1,8 @@
+FROM node:24-alpine
+WORKDIR /app
+ENV NODE_ENV=production PORT=3000 DATA_DIR=/data
+RUN mkdir -p /data && chown node:node /data && chmod 700 /data
+COPY dist ./dist
+USER node
+EXPOSE 3000
+CMD ["node", "dist/server.cjs"]
